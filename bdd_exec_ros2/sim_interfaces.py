@@ -637,7 +637,22 @@ class SimInterface:
         sample_g: Graph | None = None,
         prov_g: Graph | None = None,
     ) -> dict[URIRef, str]:
-        """Load or reset a scene, spawn selected elements, then start simulation."""
+        """Load or reset a scene, spawn selected elements, then start simulation.
+
+        Parameters:
+            scene_inst: Scene instance to prepare.
+            additional_elements: Variable-selected elements to spawn alongside scene members.
+            sample_g: Optional sample cache/destination; takes precedence over prov_g.
+            prov_g: Optional asset provenance destination; enables sampling activities in
+                the sampling destination. Captures the base-world hash on loads and resets.
+
+        With only prov_g supplied, samples and sampling activities are written there.
+        With neither graph supplied, sampled values are not retained. Graph contents
+        are never copied between destinations.
+
+        Returns:
+            Mapping from successfully spawned scene element URIs to simulator entity names.
+        """
         if self._model_graph is None:
             raise RuntimeError("scene setup requires a model graph")
         features = await self.get_sim_features(quiet=False)
