@@ -716,7 +716,7 @@ def test_setup_scene_reloads_changed_instance():
 
     asyncio.run(interface.setup_scene(scene))
 
-    interface.load_world.assert_awaited_once_with(scene)
+    interface.load_world.assert_awaited_once_with(scene, prov_g=None)
     interface.reset_simulation.assert_not_awaited()
     assert interface._active_scene_inst_id == scene.id
     assert interface.set_sim_state.await_args.args[0].state == (
@@ -839,37 +839,56 @@ def test_spawn_conversion_preserves_values_with_sampling_provenance():
     assert activities
 
 
-def test_setup_records_world_hash_for_load_and_reset(tmp_path):
-    from rdflib.namespace import PROV
-
-    interface, scene = _spawn_interface(
-        SimpleNamespace(features=[SimulatorFeatures.SPAWNING], spawn_formats=["usd"])
-    )
+def test_world_provenance_follows_loads_not_resets(tmp_path, simulator):
+    interface, scene = _spawn_interface(None)
+    _attach_simulator(interface, simulator)
     world = next(iter(scene.models))
     path = tmp_path / "world.usd"
-    path.write_bytes(b"first world")
+    path.write_bytes(b"first")
     source = add_file_entity(interface._model_graph, None, path)
     interface._model_graph.set((world, DCTERMS.source, source))
-    before = set(interface._model_graph)
-    interface.load_world = AsyncMock(return_value=path)
-    interface.reset_simulation = AsyncMock()
-    interface._send_spawn_entries = AsyncMock(return_value={})
-    interface.set_sim_state = AsyncMock()
-    hashes = []
-    for contents in (b"first world", b"changed world"):
-        path.write_bytes(contents)
-        provenance = Graph()
-        asyncio.run(interface.setup_scene(scene, sample_g=Graph(), prov_g=provenance))
-        captured = next(provenance.subjects(PROV.alternateOf, source), source)
-        hashes.append(provenance.value(captured, DCTERMS.identifier))
-        assert str(hashes[-1]).startswith("ni:///sha-256;")
-    assert hashes[0] != hashes[1]
-    interface.load_world.assert_awaited_once_with(scene)
-    interface.reset_simulation.assert_awaited_once()
-    assert set(interface._model_graph) == before
+    shared = Graph()
+    asyncio.run(interface.setup_scene(scene, world_prov_g=shared))
+    first = interface.loaded_world_entity
+    original = set(shared)
+    path.write_bytes(b"second")
     with patch("bdd_exec_ros2.sim_interfaces.capture_resolved_source_prov") as capture:
-        asyncio.run(interface.setup_scene(scene))
+        asyncio.run(interface.setup_scene(scene, world_prov_g=shared))
         capture.assert_not_called()
+    assert interface.loaded_world_entity == first
+    assert set(shared) == original
+    request_count = len(interface._load_world_srv_client.requests)
+    with pytest.raises(ValueError, match="changed since"):
+        asyncio.run(interface.load_world(scene, prov_g=shared))
+    assert len(interface._load_world_srv_client.requests) == request_count
+    assert set(shared) == original
+    path.write_bytes(b"first")
+    asyncio.run(interface.load_world(scene, prov_g=shared))
+    assert interface.loaded_world_entity == first
+    assert set(shared) == original
+    request_count = len(interface._load_world_srv_client.requests)
+    with (
+        patch(
+            "bdd_exec_ros2.sim_interfaces.capture_resolved_source_prov",
+            side_effect=OSError("cannot read world"),
+        ),
+        pytest.raises(OSError),
+    ):
+        asyncio.run(interface.load_world(scene, prov_g=shared))
+    assert len(interface._load_world_srv_client.requests) == request_count
+    assert set(shared) == original
+    assert interface.loaded_world_entity == first
+    client = interface._load_world_srv_client
+    interface._load_world_srv_client = _Client(
+        SimpleNamespace(result=Result(result=Result.RESULT_OPERATION_FAILED))
+    )
+    with pytest.raises(RuntimeError, match="load_world failed"):
+        asyncio.run(interface.load_world(scene, prov_g=shared))
+    assert set(shared) == original
+    assert interface.loaded_world_entity == first
+    interface._load_world_srv_client = client
+    asyncio.run(interface.load_world(scene))
+    assert interface.loaded_world_entity is None
 
 
 @pytest.mark.parametrize(
@@ -923,13 +942,12 @@ def test_spawn_sampling_selects_one_destination(mode):
         assert not len(samples) and not len(provenance)
 
 
-@pytest.mark.parametrize(
-    "missing, message",
-    [("source", "has no source file entity"), ("location", "has no location")],
-)
-def test_setup_reports_missing_world_source_metadata(missing, message):
+@pytest.mark.parametrize("missing", ["source", "location"])
+def test_load_reports_missing_world_source_metadata(missing):
     interface, scene = _spawn_interface(
-        SimpleNamespace(features=[SimulatorFeatures.SPAWNING], spawn_formats=["usd"])
+        SimpleNamespace(
+            features=[SimulatorFeatures.WORLD_LOADING], spawn_formats=["usd"]
+        )
     )
     world = next(iter(scene.models))
     interface._model_graph.remove((world, DCTERMS.source, None))
@@ -937,5 +955,5 @@ def test_setup_reports_missing_world_source_metadata(missing, message):
         interface._model_graph.add(
             (world, DCTERMS.source, URIRef("urn:test:world-file"))
         )
-    with pytest.raises(ValueError, match=message):
-        asyncio.run(interface.setup_scene(scene, prov_g=Graph()))
+    with pytest.raises(ValueError, match="has no located source file"):
+        asyncio.run(interface.load_world(scene, prov_g=Graph()))

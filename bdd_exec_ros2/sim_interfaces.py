@@ -23,7 +23,11 @@ from geometry_msgs.msg import PoseStamped
 from rclpy.client import Client
 from rclpy.impl.rcutils_logger import RcutilsLogger
 from rclpy.node import Node
-from rdf_utils.models.prov import capture_resolved_source_prov, get_linked_file_path
+from rdf_utils.models.prov import (
+    capture_resolved_source_prov,
+    get_file_path,
+    get_linked_file_path,
+)
 from rdf_utils.naming import get_valid_var_name
 from rdflib import Graph, URIRef
 from rdflib.namespace import DCTERMS, PROV
@@ -433,8 +437,16 @@ class SimInterface:
                 f"{response.result.error_message}"
             )
 
-    async def load_world(self, scene_inst: SceneInstanceModel) -> Path | None:
-        """Load the single supported world resource for ``scene_inst``, if any."""
+    loaded_world_entity: URIRef | None = None
+
+    async def load_world(
+        self, scene_inst: SceneInstanceModel, *, prov_g: Graph | None = None
+    ) -> Path | None:
+        """Load the single supported world resource and optionally record its source.
+
+        prov_g receives the base-world file metadata only after a successful load.
+        Recorded loads reuse the file entity and reject changed bytes; unrecorded loads clear its reference.
+        """
         features = await self.get_sim_features(quiet=False)
         if features is None or SimulatorFeatures.WORLD_LOADING not in features.features:
             raise RuntimeError("simulator does not support world loading")
@@ -447,6 +459,7 @@ class SimInterface:
             if model.types & resource_types
         )
         if not resources:
+            self.loaded_world_entity = None
             return None
         if len(resources) > 1:
             raise ValueError(
@@ -455,9 +468,21 @@ class SimInterface:
             )
 
         resource = resources[0]
-        _, path = get_linked_file_path(self._model_graph, resource.id, DCTERMS.source)
+        file_entity, path = get_linked_file_path(
+            self._model_graph, resource.id, DCTERMS.source
+        )
         if path is None:
             raise ValueError(f"Model '{resource.id}' has no located source file")
+
+        # Reject changed files before loading; publish provenance only after a successful load.
+        capture = Graph()
+        captured = None
+        if prov_g is not None:
+            captured = capture_resolved_source_prov(capture, path, roots={})
+            get_file_path(self._model_graph, file_entity, check_hash=True)
+            get_file_path(prov_g, captured, check_hash=True)
+            if captured != file_entity:
+                capture.add((captured, PROV.alternateOf, file_entity))
 
         state = await self.get_sim_state()
         if state.state == SimulationState.STATE_PLAYING:
@@ -485,6 +510,9 @@ class SimInterface:
             raise RuntimeError(
                 f"load_world failed ({response.result.result}): {response.result.error_message}"
             )
+        if prov_g is not None:
+            prov_g += capture
+        self.loaded_world_entity = captured
         return path
 
     async def reset_simulation(self) -> None:
@@ -636,6 +664,7 @@ class SimInterface:
         additional_elements: set[URIRef] | None = None,
         sample_g: Graph | None = None,
         prov_g: Graph | None = None,
+        world_prov_g: Graph | None = None,
     ) -> dict[URIRef, str]:
         """Load or reset a scene, spawn selected elements, then start simulation.
 
@@ -644,7 +673,8 @@ class SimInterface:
             additional_elements: Variable-selected elements to spawn alongside scene members.
             sample_g: Optional sample cache/destination; takes precedence over prov_g.
             prov_g: Optional asset provenance destination; enables sampling activities in
-                the sampling destination. Captures the base-world hash on loads and resets.
+                the sampling destination.
+            world_prov_g: Shared destination for successful world-load provenance.
 
         With only prov_g supplied, samples and sampling activities are written there.
         With neither graph supplied, sampled values are not retained. Graph contents
@@ -667,30 +697,10 @@ class SimInterface:
             sample_g=sample_g,
             prov_g=prov_g,
         )
-        if prov_g is not None:
-            roots, captured = {}, {}
-            for resource in scene_inst.models.values():
-                if not resource.types & _require_supported_resource_types(features):
-                    continue
-                file_entity, path = get_linked_file_path(
-                    self._model_graph, resource.id, DCTERMS.source
-                )
-                if file_entity is None:
-                    raise ValueError(f"Model '{resource.id}' has no source file entity")
-                if path is None:
-                    raise ValueError(
-                        f"Source file entity '{file_entity}' for model '{resource.id}' has no location"
-                    )
-
-                captured_entity = capture_resolved_source_prov(
-                    prov_g, path, roots=roots, captured=captured
-                )
-                if captured_entity != file_entity:
-                    prov_g.add((captured_entity, PROV.alternateOf, file_entity))
         if self._active_scene_inst_id == scene_inst.id:
             await self.reset_simulation()
         else:
-            await self.load_world(scene_inst)
+            await self.load_world(scene_inst, prov_g=world_prov_g)
             self._active_scene_inst_id = scene_inst.id
         spawned = await self._send_spawn_entries(entries, features)
         await self.set_sim_state(SimulationState(state=SimulationState.STATE_PLAYING))
