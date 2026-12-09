@@ -26,8 +26,7 @@ def load_bdd_ros_prov(graph: Graph) -> URIRef:
     add_entity(graph, ros.purl)
     graph.add((ros.purl, PROV.alternateOf, python.purl))
     for name in ("bdd_dsl", "rdf_utils", "robbdd", "scene_dsl"):
-        if not any(graph.subjects(SDO.name, Literal(name))):
-            load_py_pkg_prov(graph, name)
+        load_py_pkg_prov(graph, name)
     return python.purl
 
 

@@ -1076,11 +1076,11 @@ class BddCoordNode(Node):
 
                 recorder = self._recorders.get(context.context_id)
                 if recorder is None:
-                    sample_graph = None
-                    enable_prov = False
+                    sample_g = None
+                    world_prov_g = None
                 else:
-                    sample_graph = recorder.graph
-                    enable_prov = True
+                    sample_g = recorder.graph
+                    world_prov_g = recorder.session.prov_bundle
                 try:
                     if self._use_sim_time:
                         assert self._sim_clock is not None
@@ -1088,9 +1088,22 @@ class BddCoordNode(Node):
                     await self._sim_interface.setup_scene(
                         context.scene_inst,
                         additional_elements=additional_elements,
-                        sample_graph=sample_graph,
-                        record_prov=enable_prov,
+                        sample_g=sample_g,
+                        prov_g=sample_g,
+                        world_prov_g=world_prov_g,
                     )
+                    if (
+                        recorder is not None
+                        and self._sim_interface.loaded_world_entity is not None
+                    ):
+                        with self._scr_lock:
+                            recorder.graph.add(
+                                (
+                                    recorder.execution_id,
+                                    PROV.used,
+                                    self._sim_interface.loaded_world_entity,
+                                )
+                            )
                     if self._use_sim_time:
                         assert self._sim_clock is not None
                         await self._sim_clock.wait_for_progress(self.timeout_sec)

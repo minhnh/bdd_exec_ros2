@@ -234,7 +234,10 @@ def test_none_mode_does_not_resolve_simulation_parameters():
     node.get_parameter.assert_called_once_with("scene_setup_mode")
 
 
-def test_scene_setup_failure_cleans_up_and_continues():
+@pytest.mark.parametrize("recording", [False, True])
+def test_scene_setup_failure_cleans_up_and_continues(recording):
+    from rdflib.namespace import PROV
+
     invariant = URIRef("urn:test:invariant")
     additional = URIRef("urn:test:additional")
     scene = SimpleNamespace(has_invariant_elem=lambda element: element == invariant)
@@ -243,11 +246,27 @@ def test_scene_setup_failure_cleans_up_and_continues():
     values = {URIRef("urn:test:variable"): [invariant, additional]}
     failed_context = SimpleNamespace(context_id=uuid4(), scene_inst=object())
     started_context = SimpleNamespace(context_id=uuid4(), scene_inst=object())
+    world = URIRef("urn:test:loaded-world")
+    shared = Graph()
+    recorders = (
+        {
+            context.context_id: Mock(
+                graph=Graph(),
+                execution_id=URIRef(context.context_id.urn),
+                session=SimpleNamespace(prov_bundle=shared, save=Mock()),
+            )
+            for context in (failed_context, started_context)
+        }
+        if recording
+        else {}
+    )
     sim_interface = SimpleNamespace(
-        setup_scene=AsyncMock(side_effect=[RuntimeError("setup failed"), {}])
+        setup_scene=AsyncMock(side_effect=[RuntimeError("setup failed"), {}]),
+        loaded_world_entity=world,
     )
     node = _node(
         _sim_interface=sim_interface,
+        _recorders=recorders.copy(),
         _pending_scenarios=deque(
             [(failed_variation, values), (started_variation, values)]
         ),
@@ -268,10 +287,26 @@ def test_scene_setup_failure_cleans_up_and_continues():
         (failed_context.scene_inst,),
         (started_context.scene_inst,),
     ]
-    for setup in setup_calls:
-        assert setup.kwargs["sample_graph"] is None
+    for setup, context in zip(
+        setup_calls, (failed_context, started_context), strict=True
+    ):
+        recorder = recorders.get(context.context_id)
+        expected = recorder.graph if recorder is not None else None
+        assert setup.kwargs["sample_g"] is expected
+        assert setup.kwargs["prov_g"] is expected
+        assert setup.kwargs["world_prov_g"] is (shared if recording else None)
         assert setup.kwargs["additional_elements"] == {additional}
-        assert setup.kwargs["record_prov"] is False
+    if recording:
+        failed = recorders[failed_context.context_id]
+        started = recorders[started_context.context_id]
+        assert (started.execution_id, PROV.used, world) in started.graph
+        assert (failed.execution_id, PROV.used, world) not in failed.graph
+        failed.finish.assert_called_once_with(
+            node, "setup_failed", lock=node._scr_lock, stamp=None
+        )
+        started.finish.assert_not_called()
+        for recorder in recorders.values():
+            recorder.session.save.assert_called_once_with()
     node._remove_context_topic_reg.assert_called_once_with(failed_context.context_id)
     node._start_scenario_variant.assert_called_once_with(
         started_context, started_variation
